@@ -21,18 +21,22 @@ classifiers = [
     "Framework :: Wagtail :: 4",
     "Framework :: Wagtail :: 5",
     "Framework :: Wagtail :: 6",
+    "Framework :: Wagtail :: 7",
+    "Framework :: Wagtail :: 8",
 ]
 dependencies = [
-    "wagtail>=3.0,<7",
+    "wagtail>=3.0,<9.0",
 ]
 description = "A simple page cache for Wagtail based on the Django cache middleware."
 dynamic = ["version"]
 license = {file = "LICENSE"}
 name = "wagtail-cache"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 
 [project.urls]
+Changelog = "https://docs.coderedcorp.com/wagtail-cache/releases.html"
+Documentation = "https://docs.coderedcorp.com/wagtail-cache/"
 Source = "https://github.com/coderedcorp/wagtail-cache"
 
 [tool.setuptools]

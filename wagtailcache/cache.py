@@ -4,11 +4,10 @@ Functionality to set, serve from, and clear the cache.
 
 import logging
 import re
+from collections.abc import Callable
+from collections.abc import Iterator
 from enum import Enum
 from functools import wraps
-from typing import Callable
-from typing import List
-from typing import Optional
 from urllib.parse import unquote
 
 from django.conf import settings
@@ -17,7 +16,6 @@ from django.core.cache.backends.base import BaseCache
 from django.core.handlers.wsgi import WSGIRequest
 from django.http.response import HttpResponse
 from django.template.response import SimpleTemplateResponse
-from django.utils.cache import cc_delim_re
 from django.utils.cache import get_cache_key
 from django.utils.cache import get_max_age
 from django.utils.cache import has_vary_header
@@ -27,6 +25,17 @@ from django.utils.deprecation import MiddlewareMixin
 from wagtail import hooks
 
 from wagtailcache.settings import wagtailcache_settings
+
+
+try:
+    # Django 6.1 replaced ``cc_delim_re`` with this helper (CVE-2026-48587).
+    from django.utils.http import split_header_value
+except ImportError:  # Django < 6.1
+
+    def split_header_value(value: str, sep: str = ",") -> Iterator[str]:
+        for part in value.split(sep):
+            if stripped := part.strip():
+                yield stripped
 
 
 logger = logging.getLogger("wagtail-cache")
@@ -72,7 +81,7 @@ def _delete_vary_cookie(response: HttpResponse) -> None:
     if not response.has_header("Vary"):
         return
     # Parse the value of Vary header.
-    vary_headers = cc_delim_re.split(response["Vary"])
+    vary_headers = split_header_value(response["Vary"])
     # Build a lowercase-keyed dict to preserve the original case.
     vhdict = {}
     for item in vary_headers:
@@ -116,11 +125,17 @@ def _chop_cookies(r: WSGIRequest) -> WSGIRequest:
     if not wagtailcache_settings.WAGTAIL_CACHE_IGNORE_COOKIES:
         return r
 
-    if r.COOKIES and not (
-        settings.CSRF_COOKIE_NAME in r.COOKIES
-        or settings.SESSION_COOKIE_NAME in r.COOKIES
-    ):
-        r.COOKIES = {}
+    chopped_cookies = {}
+    meta_cookies = []
+    for k, v in r.COOKIES.items():
+        if k in {
+            settings.CSRF_COOKIE_NAME,
+            settings.SESSION_COOKIE_NAME,
+        }:
+            chopped_cookies[k] = v
+            meta_cookies.append(f"{k}={v}")
+    r.COOKIES = chopped_cookies
+    r.META["HTTP_COOKIE"] = "; ".join(meta_cookies)
     return r
 
 
@@ -187,7 +202,7 @@ class FetchFromCacheMiddleware(MiddlewareMixin):
         self._wagcache = caches[wagtailcache_settings.WAGTAIL_CACHE_BACKEND]
         super().__init__(get_response)
 
-    def process_request(self, request: WSGIRequest) -> Optional[HttpResponse]:
+    def process_request(self, request: WSGIRequest) -> HttpResponse | None:
         if not wagtailcache_settings.WAGTAIL_CACHE:
             return None
 
@@ -210,8 +225,8 @@ class FetchFromCacheMiddleware(MiddlewareMixin):
                 is_cacheable = result
 
         if not is_cacheable:
-            setattr(request, "_wagtailcache_update", False)
-            setattr(request, "_wagtailcache_skip", True)
+            request._wagtailcache_update = False
+            request._wagtailcache_skip = True
             return None  # Don't bother checking the cache.
 
         # Try and get the cached response.
@@ -220,7 +235,7 @@ class FetchFromCacheMiddleware(MiddlewareMixin):
 
             # No cache information available, need to rebuild.
             if cache_key is None:
-                setattr(request, "_wagtailcache_update", True)
+                request._wagtailcache_update = True
                 return None
 
             # We have a key, get the cached response.
@@ -229,17 +244,17 @@ class FetchFromCacheMiddleware(MiddlewareMixin):
         except Exception:
             # If the cache backend is currently unresponsive or errors out,
             # return None and log the error.
-            setattr(request, "_wagtailcache_error", True)
+            request._wagtailcache_error = True
             logger.exception("Could not fetch page from cache backend.")
             return None
 
         # No cache information available, need to rebuild.
         if response is None:
-            setattr(request, "_wagtailcache_update", True)
+            request._wagtailcache_update = True
             return None
 
         # Hit. Return cached response.
-        setattr(request, "_wagtailcache_update", False)
+        request._wagtailcache_update = False
         return response
 
 
@@ -337,15 +352,18 @@ class UpdateCacheMiddleware(MiddlewareMixin):
                 # (of the chopped request, not the real one).
                 cr = _chop_querystring(request)
                 uri = unquote(cr.build_absolute_uri())
-                keyring = self._wagcache.get("keyring", {})
-                # Get current cache keys belonging to this URI.
-                # This should be a list of keys.
-                uri_keys: List[str] = keyring.get(uri, [])
-                # Append the key to this list if not already present and save.
-                if cache_key not in uri_keys:
-                    uri_keys.append(cache_key)
-                    keyring[uri] = uri_keys
-                    self._wagcache.set("keyring", keyring)
+
+                if wagtailcache_settings.WAGTAIL_CACHE_KEYRING:
+                    keyring = self._wagcache.get("keyring", {})
+                    # Get current cache keys belonging to this URI.
+                    # This should be a list of keys.
+                    uri_keys: list[str] = keyring.get(uri, [])
+                    # Append the key to this list if not already present and save.
+                    if cache_key not in uri_keys:
+                        uri_keys.append(cache_key)
+                        keyring[uri] = uri_keys
+                        self._wagcache.set("keyring", keyring)
+
                 if isinstance(response, SimpleTemplateResponse):
 
                     def callback(r):
@@ -363,7 +381,7 @@ class UpdateCacheMiddleware(MiddlewareMixin):
         return response
 
 
-def clear_cache(urls: List[str] = []) -> None:
+def clear_cache(urls: list[str] | None = None) -> None:
     """
     Clears the Wagtail cache backend.
 
@@ -372,11 +390,17 @@ def clear_cache(urls: List[str] = []) -> None:
     deleted from the cache. If ``urls`` is ``None`` the entire cache is cleared.
     """
 
+    if urls is None:
+        urls = []
     if not wagtailcache_settings.WAGTAIL_CACHE:
         return
 
     _wagcache = caches[wagtailcache_settings.WAGTAIL_CACHE_BACKEND]
-    if urls and "keyring" in _wagcache:
+    if (
+        urls
+        and wagtailcache_settings.WAGTAIL_CACHE_KEYRING
+        and "keyring" in _wagcache
+    ):
         keyring = _wagcache.get("keyring")
         # Check the provided URL matches a key in our keyring.
         matched_urls = []

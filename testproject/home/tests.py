@@ -1,5 +1,6 @@
 import time
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import caches
@@ -142,7 +143,7 @@ class WagtailCacheTest(TestCase):
         HEAD a page and test that it was served from the cache.
         """
         response = self.client.head(url)
-        self.assertEqual(response.get(self.header_name, None), Status.HIT.value)
+        self.assertEqual(Status.HIT.value, response.get(self.header_name, None))
         return response
 
     def get_hit(self, url: str):
@@ -150,7 +151,7 @@ class WagtailCacheTest(TestCase):
         Gets a page and tests that it was served from the cache.
         """
         response = self.client.get(url)
-        self.assertEqual(response.get(self.header_name, None), Status.HIT.value)
+        self.assertEqual(Status.HIT.value, response.get(self.header_name, None))
         return response
 
     def head_miss(self, url: str):
@@ -159,7 +160,7 @@ class WagtailCacheTest(TestCase):
         """
         response = self.client.head(url)
         self.assertEqual(
-            response.get(self.header_name, None), Status.MISS.value
+            Status.MISS.value, response.get(self.header_name, None)
         )
 
     def get_miss(self, url: str):
@@ -168,7 +169,7 @@ class WagtailCacheTest(TestCase):
         """
         response = self.client.get(url)
         self.assertEqual(
-            response.get(self.header_name, None), Status.MISS.value
+            Status.MISS.value, response.get(self.header_name, None)
         )
         return response
 
@@ -179,7 +180,7 @@ class WagtailCacheTest(TestCase):
         """
         response = self.client.head(url)
         self.assertEqual(
-            response.get(self.header_name, None), Status.SKIP.value
+            Status.SKIP.value, response.get(self.header_name, None)
         )
         self.assertTrue(
             CacheControl.NOCACHE.value in response.get("Cache-Control", "")
@@ -193,7 +194,7 @@ class WagtailCacheTest(TestCase):
         """
         response = self.client.get(url)
         self.assertEqual(
-            response.get(self.header_name, None), Status.SKIP.value
+            Status.SKIP.value, response.get(self.header_name, None)
         )
         self.assertTrue(
             CacheControl.NOCACHE.value in response.get("Cache-Control", "")
@@ -208,7 +209,7 @@ class WagtailCacheTest(TestCase):
         response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
-            response.get(self.header_name, None), Status.ERROR.value
+            Status.ERROR.value, response.get(self.header_name, None)
         )
         return response
 
@@ -219,7 +220,7 @@ class WagtailCacheTest(TestCase):
         response = self.client.head(url)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
-            response.get(self.header_name, None), Status.ERROR.value
+            Status.ERROR.value, response.get(self.header_name, None)
         )
         return response
 
@@ -230,7 +231,7 @@ class WagtailCacheTest(TestCase):
         """
         response = self.client.post(url)
         self.assertEqual(
-            response.get(self.header_name, None), Status.SKIP.value
+            Status.SKIP.value, response.get(self.header_name, None)
         )
         self.assertTrue(
             CacheControl.NOCACHE.value in response.get("Cache-Control", "")
@@ -362,6 +363,30 @@ class WagtailCacheTest(TestCase):
         self.get_hit(self.page_cachedpage.get_url())
 
     @override_settings(WAGTAIL_CACHE_IGNORE_COOKIES=True)
+    def test_keep_django_cookies_and_ignore_others(self):
+        # Test that we can vary our response based on Django native cookies
+        # (CSRF, Session) and hit cache when these have the same values,
+        # regardless of other (tracking) cookies
+
+        # First we visit a page that sets the CSRF cookie
+        self.get_skip(self.page_csrfpage.get_url())
+        # Then we visit another page, and expect a miss first time
+        self.get_miss(self.page_cachedpage.get_url())
+        # We now set an irrelevant cookie
+        self.client.cookies["annoying_tracker"] = "we see all"
+        # Third request should still hit from the cache, regardless of new cookie
+        response = self.get_hit(self.page_cachedpage.get_url())
+        # But request should still keep the CSRF Cookie
+        self.assertTrue(
+            settings.CSRF_COOKIE_NAME in response.wsgi_request.COOKIES
+        )
+        # But no other cookies
+        self.assertEqual(1, len(response.wsgi_request.COOKIES))
+        # Next add another tracking cookie and check that we still get a hit
+        self.client.cookies["_dataminer"] = "precious data"
+        self.get_hit(self.page_cachedpage.get_url())
+
+    @override_settings(WAGTAIL_CACHE_IGNORE_COOKIES=True)
     def test_vary_header_parse(self):
         self.get_miss(reverse("vary_view"))
         r = self.get_hit(reverse("vary_view"))
@@ -369,11 +394,16 @@ class WagtailCacheTest(TestCase):
         # case and order of the other items.
         self.assertEqual(r["Vary"], "A, B, C")
 
+    @override_settings(WAGTAIL_CACHE_IGNORE_COOKIES=True)
+    def test_vary_header_parse_whitespace(self):
+        self.get_miss(reverse("vary_whitespace_view"))
+        r = self.get_hit(reverse("vary_whitespace_view"))
+        # Whitespace around every token is stripped, including the first and
+        # last, so a padded ``Cookie`` is still recognized and removed.
+        self.assertEqual(r["Vary"], "A, B, C")
+
     def test_page_restricted(self):
-        auth_url = "/_util/authenticate_with_password/%d/%d/" % (
-            self.view_restriction.id,
-            self.page_cachedpage_restricted.id,
-        )
+        auth_url = f"/_util/authenticate_with_password/{self.view_restriction.id}/{self.page_cachedpage_restricted.id}/"
         response = self.client.post(
             auth_url,
             {
@@ -387,14 +417,19 @@ class WagtailCacheTest(TestCase):
         # First get should skip cache, and also be set to private.
         response = self.get_skip(self.page_cachedpage_restricted.get_url())
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.get("Cache-Control", None), CacheControl.PRIVATE.value
+        # Check that Cache-Control starts with 'private' (may have additional directives in Wagtail 6.4+)
+        self.assertTrue(
+            response.get("Cache-Control", None).startswith(
+                CacheControl.PRIVATE.value
+            )
         )
         # Second get should continue to skip and also be set to private.
         response = self.get_skip(self.page_cachedpage_restricted.get_url())
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.get("Cache-Control", None), CacheControl.PRIVATE.value
+        self.assertTrue(
+            response.get("Cache-Control", None).startswith(
+                CacheControl.PRIVATE.value
+            )
         )
 
     def test_page_404(self):
@@ -404,7 +439,7 @@ class WagtailCacheTest(TestCase):
 
     @modify_settings(
         MIDDLEWARE={
-            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",  # noqa
+            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",
         }
     )
     def test_page_miss_without_auth(self):
@@ -412,7 +447,7 @@ class WagtailCacheTest(TestCase):
 
     @modify_settings(
         MIDDLEWARE={
-            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",  # noqa
+            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",
         }
     )
     def test_page_hit_without_auth(self):
@@ -420,7 +455,7 @@ class WagtailCacheTest(TestCase):
 
     @modify_settings(
         MIDDLEWARE={
-            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",  # noqa
+            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",
         }
     )
     def test_page_skip_without_auth(self):
@@ -428,7 +463,7 @@ class WagtailCacheTest(TestCase):
 
     @modify_settings(
         MIDDLEWARE={
-            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",  # noqa
+            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",
         }
     )
     def test_page_restricted_without_auth(self):
@@ -436,7 +471,7 @@ class WagtailCacheTest(TestCase):
 
     @modify_settings(
         MIDDLEWARE={
-            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",  # noqa
+            "remove": "django.contrib.auth.middleware.AuthenticationMiddleware",
         }
     )
     def test_page_404_without_auth(self):
@@ -447,7 +482,7 @@ class WagtailCacheTest(TestCase):
     # Views use the decorators and should work without the middleware.
     @modify_settings(
         MIDDLEWARE={
-            "remove": "wagtailcache.cache.UpdateCacheMiddleware",  # noqa
+            "remove": "wagtailcache.cache.UpdateCacheMiddleware",
             "remove": "wagtailcache.cache.FetchFromCacheMiddleware",  # noqa
         }
     )
@@ -457,7 +492,7 @@ class WagtailCacheTest(TestCase):
 
     @modify_settings(
         MIDDLEWARE={
-            "remove": "wagtailcache.cache.UpdateCacheMiddleware",  # noqa
+            "remove": "wagtailcache.cache.UpdateCacheMiddleware",
             "remove": "wagtailcache.cache.FetchFromCacheMiddleware",  # noqa
         }
     )
@@ -469,7 +504,7 @@ class WagtailCacheTest(TestCase):
 
     @modify_settings(
         MIDDLEWARE={
-            "remove": "wagtailcache.cache.UpdateCacheMiddleware",  # noqa
+            "remove": "wagtailcache.cache.UpdateCacheMiddleware",
             "remove": "wagtailcache.cache.FetchFromCacheMiddleware",  # noqa
         }
     )
@@ -508,6 +543,7 @@ class WagtailCacheTest(TestCase):
 
     # ---- PURGE SPECIFIC URLS & CLEAR ALL--------------------------------------
 
+    @override_settings(WAGTAIL_CACHE_KEYRING=True)
     def test_cache_keyring(self):
         # Check if keyring is not present
         self.assertEqual(self.cache.get("keyring"), None)
@@ -515,11 +551,13 @@ class WagtailCacheTest(TestCase):
         self.get_miss(self.page_cachedpage.get_url())
         # Get first key from keyring
         key = next(iter(self.cache.get("keyring")))
-        url = "http://%s%s" % ("testserver", self.page_cachedpage.get_url())
+        url = "http://{}{}".format("testserver", self.page_cachedpage.get_url())
         # Compare Keys
         self.assertEqual(key, url)
 
-    @override_settings(WAGTAIL_CACHE_BACKEND="one_second")
+    @override_settings(
+        WAGTAIL_CACHE_BACKEND="one_second", WAGTAIL_CACHE_KEYRING=True
+    )
     def test_cache_keyring_no_uri_key_duplication(self):
         # First get to populate keyring
         self.get_miss(self.page_cachedpage.get_url())
@@ -532,7 +570,7 @@ class WagtailCacheTest(TestCase):
         # Fetch the first page again
         self.get_miss(self.page_cachedpage.get_url())
         # Check the keyring does not contain duplicate uri_keys
-        url = "http://%s%s" % ("testserver", self.page_cachedpage.get_url())
+        url = "http://{}{}".format("testserver", self.page_cachedpage.get_url())
         keyring = self.cache.get("keyring")
         self.assertEqual(len(keyring.get(url, [])), 1)
 
@@ -546,6 +584,7 @@ class WagtailCacheTest(TestCase):
         # Now the page should miss cache.
         self.get_miss(self.page_cachedpage.get_url())
 
+    @override_settings(WAGTAIL_CACHE_KEYRING=True)
     def test_clear_cache_url(self):
         u1 = self.page_cachedpage.get_url()
         u2 = self.page_cachedpage.get_url() + "?action=pytest"
